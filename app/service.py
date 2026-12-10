@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 
+from sqlalchemy import text
 from sqlmodel import Session, select
 
 from . import mcp_client
@@ -50,20 +51,68 @@ def get_messages(session: Session, node_id: int) -> list[Message]:
     )
 
 
+# One recursive query walks a node's parent links. `path` holds the ids seen so far, so a
+# corrupted cycle stops where the loop would revisit a node, as the old per-row walk did.
+_ANCESTOR_IDS = text(
+    """
+    WITH RECURSIVE chain(id, parent_id, depth, path) AS (
+        SELECT id, parent_id, 1, ',' || :self_id || ',' || id || ','
+        FROM node WHERE id = :parent_id AND tree_id = :tree_id AND id <> :self_id
+        UNION ALL
+        SELECT n.id, n.parent_id, c.depth + 1, c.path || n.id || ','
+        FROM node AS n JOIN chain AS c ON n.id = c.parent_id
+        WHERE n.tree_id = :tree_id AND instr(c.path, ',' || n.id || ',') = 0
+    )
+    SELECT id FROM chain ORDER BY depth DESC
+    """
+)
+# Stay well under SQLite's bound-parameter limit when loading a very deep path.
+_IN_CHUNK = 900
+
+
+def _ancestor_ids(session: Session, node: Node) -> list[int]:
+    """Ancestor ids from the root to the parent, in one query whatever the depth.
+
+    The walk stops at a missing parent, a parent in another topic or a repeated id."""
+    if node.parent_id is None:
+        return []
+    params = {
+        # A node not yet flushed has no id; -1 never matches a stored row.
+        "self_id": node.id if node.id is not None else -1,
+        "parent_id": node.parent_id,
+        "tree_id": node.tree_id,
+    }
+    rows = session.execute(_ANCESTOR_IDS, params)  # Autoflushes pending nodes first.
+    return [row[0] for row in rows]
+
+
+def _messages_by_node(session: Session, node_ids: list[int]) -> dict[int, list[Message]]:
+    grouped: dict[int, list[Message]] = {node_id: [] for node_id in node_ids}
+    for start in range(0, len(node_ids), _IN_CHUNK):
+        chunk = node_ids[start : start + _IN_CHUNK]
+        for message in session.exec(
+            select(Message).where(Message.node_id.in_(chunk)).order_by(Message.node_id, Message.id)
+        ):
+            grouped[message.node_id].append(message)
+    return grouped
+
+
 def get_ancestors(session: Session, node: Node) -> list[tuple[Node, list[Message]]]:
-    """Return nodes and their messages from root to parent, excluding the current node."""
-    chain: list[Node] = []
-    pid = node.parent_id
-    seen = {node.id}
-    while pid is not None and pid not in seen:
-        seen.add(pid)
-        parent = session.get(Node, pid)
-        if parent is None or parent.tree_id != node.tree_id:
-            break
-        chain.append(parent)
-        pid = parent.parent_id
-    chain.reverse()  # Root to parent.
-    return [(n, get_messages(session, n.id)) for n in chain]
+    """Return nodes and their messages from root to parent, excluding the current node.
+
+    A constant number of queries (the walk, the nodes, the messages) instead of two
+    per ancestor: every question asked runs this, and a long conversation is deep."""
+    ids = _ancestor_ids(session, node)
+    if not ids:
+        return []
+    nodes: dict[int, Node] = {}
+    for start in range(0, len(ids), _IN_CHUNK):
+        chunk = ids[start : start + _IN_CHUNK]
+        nodes.update(
+            (item.id, item) for item in session.exec(select(Node).where(Node.id.in_(chunk)))
+        )
+    messages = _messages_by_node(session, ids)
+    return [(nodes[node_id], messages[node_id]) for node_id in ids if node_id in nodes]
 
 
 def get_thread(session: Session, node: Node) -> list[tuple[Node, list[Message]]]:
@@ -174,16 +223,7 @@ def fetch_memory_note(
 
 def _path_node_ids(session: Session, node: Node) -> list[int]:
     """Ancestor ids root-first plus the node itself, without loading messages."""
-    chain, pid, seen = [], node.parent_id, {node.id}
-    while pid is not None and pid not in seen:
-        seen.add(pid)
-        parent = session.get(Node, pid)
-        if parent is None or parent.tree_id != node.tree_id:
-            break
-        chain.append(parent.id)
-        pid = parent.parent_id
-    chain.reverse()
-    return chain + [node.id]
+    return _ancestor_ids(session, node) + [node.id]
 
 
 def _fact_record(raw) -> dict | None:
