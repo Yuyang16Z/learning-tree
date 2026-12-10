@@ -904,6 +904,7 @@ def follow(
         else:
             outcome = _stored_outcome(session, target)
             events = iter([_sse({**opening, "status": outcome["status"]}), _sse(outcome)])
+    session.close()  # A reattached viewer must not hold a pooled connection while it waits.
     return StreamingResponse(events, media_type="text/event-stream", headers=_STREAM_HEADERS)
 
 
@@ -968,8 +969,12 @@ def ask(node_id: int, body: AskIn, session: Session = Depends(get_session)) -> S
         spec = to_spec(cfg, session)
         config_id = cfg.id
         previous_messages = get_messages(session, node_id)
+        running = _GENERATIONS.get(node_id)
+        # A generation that has finished stays registered until its worker thread
+        # unregisters it, shortly after viewers get the final event. A follow-up sent
+        # in that gap is not asking a busy node: the answer is already stored.
         if node.status == "pending" or (
-            node_id in _GENERATIONS and not _GENERATIONS[node_id].stop.is_set()
+            running is not None and not running.stop.is_set() and not running.finished.is_set()
         ):
             raise HTTPException(409, {"message": "这个节点正在生成", "node_id": node_id})
         if body.mode == "retry":
@@ -1686,6 +1691,11 @@ def ask(node_id: int, body: AskIn, session: Session = Depends(get_session)) -> S
             except Exception:
                 pass
 
+    # Return this request's pooled connection now. FastAPI closes the session only when
+    # the streamed answer ends, and reading the path after the commit above began a new
+    # transaction: every open stream would hold a connection, and the workers' own
+    # sessions would wait for the pool (scripts/load_test.py, 50 learners).
+    session.close()
     threading.Thread(target=run, daemon=True).start()
     opening = {"started": True, "node_id": target_id, "request_id": request_id, "status": "pending"}
     return StreamingResponse(
