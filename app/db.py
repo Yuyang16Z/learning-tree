@@ -3,7 +3,8 @@ import sqlite3
 from collections.abc import Iterator
 
 from sqlalchemy import event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import QueuePool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from . import search_index  # Registers the metadata hook that indexes test schemas too.
@@ -29,6 +30,10 @@ def _configure_sqlite(dbapi_connection, _connection_record) -> None:
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
         cursor.execute("PRAGMA journal_mode=WAL")
+        # In WAL mode NORMAL skips one fsync per commit and still never corrupts the
+        # file; a power cut can lose only the last commits. Streaming answers commit a
+        # checkpoint every half second each, so this is most of their write cost.
+        cursor.execute("PRAGMA synchronous=NORMAL")
     finally:
         cursor.close()
 
@@ -60,10 +65,29 @@ def _end_failed_commit(context) -> None:
         dbapi_connection.rollback()
 
 
-engine = create_engine(
-    settings.database_url,
-    connect_args={"check_same_thread": False},  # Streaming runs in worker threads.
-)
+# Connections kept open for reuse. Beyond these, a session opens another connection
+# instead of waiting for one, and that extra connection is closed when returned.
+POOL_SIZE = 20
+
+
+def _engine_options(url: str) -> dict:
+    """A file database never makes a session wait for a pooled connection.
+
+    Sync endpoints run in Starlette's thread pool (40 threads), and FastAPI closes a
+    request's session only after the response, in that same pool. With SQLAlchemy's
+    default limit of 15 connections, 50 concurrent learners left every pool thread
+    waiting for a connection that only a waiting close could return, until the 30 s
+    pool timeout failed the requests (scripts/load_test.py). With no limit, nothing
+    waits on the pool; write contention is left to SQLite's own busy timeout.
+    In-memory test databases keep their default pool."""
+    options: dict = {"connect_args": {"check_same_thread": False}}  # Streaming uses threads.
+    database = make_url(url).database
+    if url.startswith("sqlite") and database not in (None, "", ":memory:"):
+        options.update(poolclass=QueuePool, pool_size=POOL_SIZE, max_overflow=-1)
+    return options
+
+
+engine = create_engine(settings.database_url, **_engine_options(settings.database_url))
 
 # Idempotently add missing columns; create_all creates tables but cannot ALTER existing ones.
 _ADDED_COLUMNS = {
