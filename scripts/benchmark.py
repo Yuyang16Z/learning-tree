@@ -22,6 +22,9 @@ _TMP = tempfile.mkdtemp(prefix="learning-tree-bench-")
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_TMP) / 'bench.db'}"
 os.environ["DEFAULT_API_KEY"] = ""
 os.environ["MEMORY_RETRIEVAL_MODE"] = "lexical"
+# The test client calls itself "testserver" and sends no access token.
+os.environ["ALLOWED_HOSTS"] = "testserver"
+os.environ["ACCESS_TOKEN_MODE"] = "off"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import event  # noqa: E402
