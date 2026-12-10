@@ -446,3 +446,46 @@ def test_additive_migration_on_legacy_schema_does_not_rewrite_messages(tmp_path,
         assert session.get(Node, 1).source_message_id is None
         assert session.get(Message, 2).sources is None
     engine.dispose()
+
+
+def test_follow_up_right_after_answer_is_not_rejected_as_busy(setup):
+    """The worker unregisters a finished answer just after viewers get its final event;
+    a follow-up sent in that gap (found by scripts/load_test.py) must not get 409."""
+    client, engine = setup
+    root = tree(client)["root_node_id"]
+    answered = ask(client, root)
+    node_id = answered[-1]["node_id"]
+    assert answered[-1]["done"] is True
+    finished = nodes.Generation(request_id="finished")
+    finished.finished.set()
+    nodes._GENERATIONS[node_id] = finished  # The worker has not unregistered it yet.
+    follow_up = ask(client, node_id, "追问")
+    assert follow_up[-1]["done"] is True
+    running = nodes.Generation(request_id="running")
+    nodes._GENERATIONS[node_id] = running  # Still producing: the node is busy.
+    with Session(engine) as session:
+        assert session.get(Node, node_id).status == "complete"
+    response = client.post(f"/nodes/{node_id}/ask", json={"question": "再问"})
+    assert response.status_code == 409
+    running.stop.set()
+
+
+def test_streaming_ask_returns_its_database_connection(setup, monkeypatch):
+    """An answer streams for seconds; neither its request nor a reattached viewer may
+    keep a pooled connection meanwhile, or concurrent answers exhaust the pool and the
+    answer workers wait for it (found by scripts/load_test.py with 50 learners)."""
+    client, engine = setup
+    root = tree(client)["root_node_id"]
+    release = threading.Event()
+    monkeypatch.setattr(nodes, "stream_chat", lambda *a, **k: iter(release.wait(5) and ()))
+    with Session(engine) as session:
+        response = nodes.ask(root, nodes.AskIn(question="问题", request_id="r1"), session)
+        assert response.media_type == "text/event-stream"
+        assert not session.in_transaction()
+    with Session(engine) as session:
+        response = nodes.follow(root, "r1", 0, session)
+        assert response.media_type == "text/event-stream"
+        assert not session.in_transaction()
+    release.set()
+    for generation in list(nodes._GENERATIONS.values()):
+        generation.finished.wait(5)
