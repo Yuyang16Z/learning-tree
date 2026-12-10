@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections import Counter
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 from sqlalchemy import JSON, literal
 from sqlalchemy.dialects.sqlite import insert
@@ -23,7 +23,7 @@ from .models import (
 from .preference_supplements import eligible_supplements
 from .schemas import RetrievalSettingsOut
 from .semantic_models import get_backend
-from .text_relevance import bm25
+from .text_relevance import TERM_COUNT_CACHE_SIZE, bm25, term_counts
 from .text_relevance import normalized as _normalized
 from .text_relevance import tokens as _tokens
 
@@ -106,7 +106,7 @@ _INVALID_SOURCE_STATES = {"pending", "error", "interrupted"}
 
 
 def _lexical_scores(query: str, candidates: list[MemoryHit]) -> dict[int, float]:
-    documents = [Counter(_tokens(item.content)) for item in candidates]
+    documents = [term_counts(item.content) for item in candidates]
     scores, _ = bm25(_tokens(query), documents)
     return {
         item.memory_id: score for item, score in zip(candidates, scores, strict=True) if score > 0
@@ -161,7 +161,7 @@ def _candidates(
         # Hard filters precede embedding and reranking. Facts outside the path reach
         # the models only through the opt-in scopes below, and stay labelled.
         rows = session.exec(
-            select(Memory)
+            select(Memory.id, Memory.source_node_id, Memory.content)
             .join(Node, Memory.source_node_id == Node.id)
             .where(
                 Memory.kind == "fact",
@@ -174,11 +174,12 @@ def _candidates(
             .order_by(Memory.id.desc())
         )
         facts = [
-            MemoryHit(row.id, row.source_node_id, row.content, tree_id=tree_id) for row in rows
+            MemoryHit(memory_id, source_node_id, content, tree_id=tree_id)
+            for memory_id, source_node_id, content in rows
         ]
         if config.include_siblings:
             rows = session.exec(
-                select(Memory, Node.title)
+                select(Memory.id, Memory.source_node_id, Memory.content, Node.title)
                 .join(Node, Memory.source_node_id == Node.id)
                 .where(
                     Memory.kind == "fact",
@@ -192,18 +193,25 @@ def _candidates(
             )
             facts.extend(
                 MemoryHit(
-                    memory.id,
-                    memory.source_node_id,
-                    memory.content,
+                    memory_id,
+                    source_node_id,
+                    content,
                     scope="tree",
                     tree_id=tree_id,
                     node_title=_title(node_title),
                 )
-                for memory, node_title in rows
+                for memory_id, source_node_id, content, node_title in rows
             )
         if config.include_other_trees:
             rows = session.exec(
-                select(Memory, Node.title, KnowledgeTree.title)
+                select(
+                    Memory.id,
+                    Memory.source_node_id,
+                    Memory.content,
+                    Memory.tree_id,
+                    Node.title,
+                    KnowledgeTree.title,
+                )
                 .join(Node, Memory.source_node_id == Node.id)
                 .join(KnowledgeTree, KnowledgeTree.id == Memory.tree_id)
                 .where(
@@ -218,15 +226,15 @@ def _candidates(
             )
             facts.extend(
                 MemoryHit(
-                    memory.id,
-                    memory.source_node_id,
-                    memory.content,
+                    memory_id,
+                    source_node_id,
+                    content,
                     scope="other",
-                    tree_id=memory.tree_id,
+                    tree_id=fact_tree_id,
                     tree_title=_title(tree_title),
                     node_title=_title(node_title),
                 )
-                for memory, node_title, tree_title in rows
+                for memory_id, source_node_id, content, fact_tree_id, node_title, tree_title in rows
             )
     return preferences, facts
 
@@ -304,11 +312,16 @@ def _vectors(
     return [vectors[item.memory_id] for item in candidates]
 
 
+# Fact texts repeat across questions; normalising each once keeps deduplication cheap
+# when a wider scope holds every fact.
+_normalized_fact = lru_cache(maxsize=TERM_COUNT_CACHE_SIZE)(_normalized)
+
+
 def _deduplicate(candidates: list[MemoryHit], existing_text: str = "") -> list[MemoryHit]:
     seen, output = set(), []
     existing = _normalized(existing_text)
     for item in candidates:
-        content = _normalized(item.content)
+        content = _normalized_fact(item.content)
         if not content or content in seen or (existing and content in existing):
             continue
         seen.add(content)

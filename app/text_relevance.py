@@ -14,6 +14,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from functools import lru_cache
 
 STOPWORDS = frozenset(
     {
@@ -109,6 +110,20 @@ def tokens(text: str) -> list[str]:
     return result
 
 
+# Memory recall scores every fact in a wider scope against each question. Facts rarely
+# change, so their term counts are kept per distinct text; about 1 KB each at most.
+TERM_COUNT_CACHE_SIZE = 32768
+
+
+@lru_cache(maxsize=TERM_COUNT_CACHE_SIZE)
+def term_counts(text: str) -> Counter:
+    """Counter of tokens(text), shared between calls: callers must not modify it.
+
+    Reading a missing term from a Counter returns 0 without inserting it, so BM25
+    scoring leaves the shared object unchanged."""
+    return Counter(tokens(text))
+
+
 def idf(document_count: int, frequency: int) -> float:
     return math.log(1 + (document_count - frequency + 0.5) / (frequency + 0.5))
 
@@ -124,12 +139,13 @@ def bm25(
     count = len(documents)
     if not query or not count:
         return [0.0] * count, {}
-    average = sum(sum(doc.values()) for doc in documents) / count or 1
-    frequencies = Counter(term for doc in documents for term in doc if term in query)
+    lengths = [sum(doc.values()) for doc in documents]
+    average = sum(lengths) / count or 1
+    frequencies = Counter(term for doc in documents for term in query if term in doc)
     weights = {term: idf(count, frequencies[term]) for term in query if frequencies[term]}
     scores = []
-    for doc in documents:
-        length, score = sum(doc.values()), 0.0
+    for doc, length in zip(documents, lengths, strict=True):
+        score = 0.0
         for term, weight in weights.items():
             tf = doc[term]
             if tf:
